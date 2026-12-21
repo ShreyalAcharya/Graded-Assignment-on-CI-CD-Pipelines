@@ -172,9 +172,11 @@ def main() -> None:
                 log_excerpt = text  # last existing log of the stage wins
         if failed[0] == "Test":
             log_excerpt = strip_ansi(read_log("pytest.log"))
+            # only pytest's result lines ("FAILED test_app.py::test_x - ..."), not log output
             failing_tests = [
-                line.strip() for line in log_excerpt.splitlines()
-                if line.startswith(("FAILED ", "ERROR "))
+                line.strip() if len(line.strip()) <= 240 else line.strip()[:240] + " ..."
+                for line in log_excerpt.splitlines()
+                if re.match(r"^(FAILED|ERROR) \S+::\S+", line)
             ]
         if failed[0] == "Deploy to EC2" and rolled_back:
             failure_reason += f" The previous version was restored automatically ({rolled_back[-1]})."
