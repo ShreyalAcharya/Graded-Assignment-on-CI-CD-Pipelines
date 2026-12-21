@@ -1,0 +1,31 @@
+# Keep the build context (and the image) small and free of secrets
+.git
+.github
+.gitignore
+.dockerignore
+Dockerfile
+README.md
+LICENSE
+docs/
+aws/
+scripts/
+reports/
+
+# Tests are run by the pipeline, not shipped
+test_app.py
+conftest.py
+requirements-dev.txt
+.pytest_cache/
+
+# Python artefacts / virtualenvs
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+
+# Secrets - never bake these into an image
+.env
+.env.*
+*.pem
+*.key

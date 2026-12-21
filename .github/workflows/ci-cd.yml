@@ -1,0 +1,297 @@
+# =============================================================================
+# CI/CD: test -> build (tag = commit SHA) -> push to Amazon ECR -> deploy to EC2
+#        over SSH -> verify /health -> customized email (success or failure)
+#
+# Secrets/variables are configured in GitHub -> Settings -> Secrets and
+# variables -> Actions. See README.md ("Configure the pipeline") for the list.
+# =============================================================================
+name: CI/CD - Flask app to EC2
+
+on:
+  push:
+    branches: [main]      # every push to main runs the full pipeline
+  workflow_dispatch:      # manual "Run workflow" button (handy after adding secrets)
+
+permissions:
+  contents: read
+  id-token: write         # only used if you log in to AWS with AWS_ROLE_ARN (OIDC) instead of access keys
+
+concurrency:              # never run two deployments to the same instance at once
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'student-registration-app' }}
+  CONTAINER_NAME: student-registration-app
+  APP_PORT: "5000"
+  PYTHON_VERSION: "3.12"
+  IMAGE_TAG: ${{ github.sha }}   # every image is traceable to the exact commit
+
+jobs:
+  cicd:
+    name: Test → Build → Push → Deploy → Verify → Notify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash       # bash -eo pipefail: any failing command fails its step
+
+    env:
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER || 'ec2-user' }}
+      EC2_SECURITY_GROUP_ID: ${{ secrets.EC2_SECURITY_GROUP_ID }}
+      SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+      TEST_MONGO_URI: mongodb://localhost:27017/test_student_db?serverSelectionTimeoutMS=5000
+
+    services:
+      mongodb:            # throwaway MongoDB used only by the Test and smoke-test steps
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping: 1})'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      # ------------------------------------------------------------ 1. Checkout
+      - name: "1. Checkout"
+        id: checkout
+        uses: actions/checkout@v7
+
+      # ------------------------------------------------ 2. Install dependencies
+      - name: "2. Set up Python"
+        id: setup_python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: "2. Install dependencies (requirements.txt)"
+        id: install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      # ------------------------------------------------- 3. Test (quality gate)
+      # If any test fails this step fails, and every later stage is skipped:
+      # nothing is built, pushed or deployed.
+      - name: "3. Test (pytest)"
+        id: test
+        run: |
+          mkdir -p reports
+          python -m pytest -v -rA --junitxml=reports/junit.xml 2>&1 | tee reports/pytest.log
+
+      # ----------------------------------------------------------- 4. Build
+      - name: "4. Build Docker image (tag = commit SHA)"
+        id: build
+        run: |
+          mkdir -p reports
+          docker build \
+            --build-arg APP_VERSION="$IMAGE_TAG" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$ECR_REPOSITORY:$IMAGE_TAG" . 2>&1 | tee reports/build.log
+          docker image ls "$ECR_REPOSITORY"
+
+      - name: "4. Smoke-test the image (/health must answer)"
+        id: smoke
+        run: |
+          docker run -d --name smoke --network host \
+            -e MONGO_URI="mongodb://localhost:27017/smoke_db?serverSelectionTimeoutMS=5000" \
+            -e SECRET_KEY=smoke-test "$ECR_REPOSITORY:$IMAGE_TAG"
+          ok=0
+          for i in $(seq 1 20); do
+            body=$(curl -fsS --max-time 3 http://localhost:5000/health || true)
+            if [ -n "$body" ] && jq -e --arg v "$IMAGE_TAG" '.status == "ok" and .version == $v' <<<"$body" >/dev/null 2>&1; then
+              echo "Smoke test passed on attempt $i: $body"; ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs smoke > reports/smoke.log 2>&1 || true
+          docker rm -f smoke >/dev/null
+          if [ "$ok" != 1 ]; then
+            echo "::error::Container did not become healthy"; cat reports/smoke.log; exit 1
+          fi
+
+      # ----------------------------------------------------- 5. Push to ECR
+      - name: "5. Configure AWS credentials"
+        id: aws_creds
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          # Option A: IAM user access keys   (set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY)
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          # Option B: keyless OIDC role      (set only AWS_ROLE_ARN)
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+      - name: "5. Log in to Amazon ECR"
+        id: ecr_login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: "5. Push image to Amazon ECR"
+        id: push
+        env:
+          REGISTRY: ${{ steps.ecr_login.outputs.registry }}
+        run: |
+          IMAGE_URI="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$IMAGE_URI"
+          docker push "$IMAGE_URI" 2>&1 | tee reports/push.log
+          echo "image_uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+          echo "Pushed $IMAGE_URI"
+
+      # ----------------------------------------------------- 6. Deploy to EC2
+      # Port 22 (and the app port) stay closed to the internet: this step opens
+      # them for this runner's IP only, and the cleanup step below closes them.
+      # Skipped if EC2_SECURITY_GROUP_ID is not set.
+      - name: "6. Allow this runner through the EC2 security group"
+        id: sg_open
+        if: env.EC2_SECURITY_GROUP_ID != ''
+        run: |
+          RUNNER_IP=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+          echo "RUNNER_IP=$RUNNER_IP" >> "$GITHUB_ENV"
+          for port in 22 "$APP_PORT"; do
+            aws ec2 authorize-security-group-ingress --group-id "$EC2_SECURITY_GROUP_ID" \
+              --ip-permissions "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=$RUNNER_IP/32,Description=github-actions-run-$GITHUB_RUN_ID}]" \
+              >/dev/null 2>sg_err.txt \
+              || grep -q "InvalidPermission.Duplicate" sg_err.txt \
+              || { cat sg_err.txt; exit 1; }
+            echo "Opened tcp/$port for $RUNNER_IP/32"
+          done
+
+      - name: "6. Deploy to EC2 over SSH (pull, replace container, health gate)"
+        id: deploy
+        env:
+          IMAGE_URI: ${{ steps.push.outputs.image_uri }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          FLASK_SECRET_KEY: ${{ secrets.FLASK_SECRET_KEY }}
+        run: |
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "::error::EC2_HOST and EC2_SSH_KEY secrets are required for the deploy stage"; exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          SSH=(ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15
+               -o ServerAliveInterval=15 -o BatchMode=yes "$EC2_USER@$EC2_HOST")
+
+          # wait for SSH to accept us (security-group changes take a few seconds)
+          for i in $(seq 1 10); do
+            "${SSH[@]}" true 2>/dev/null && break
+            echo "SSH not reachable yet (attempt $i/10)"; sleep 6
+          done
+
+          # Stream scripts/deploy.sh to the instance with the settings exported in
+          # front of it - secrets never appear on a command line or in the repo.
+          {
+            printf 'export IMAGE_URI=%q AWS_REGION=%q CONTAINER_NAME=%q APP_PORT=%q\n' \
+              "$IMAGE_URI" "$AWS_REGION" "$CONTAINER_NAME" "$APP_PORT"
+            printf 'export MONGO_URI=%q FLASK_SECRET_KEY=%q\n' "$MONGO_URI" "$FLASK_SECRET_KEY"
+            cat scripts/deploy.sh
+          } | "${SSH[@]}" 'bash -s' 2>&1 | tee reports/deploy.log
+
+          INSTANCE_ID=$(grep -oE '^DEPLOY_INSTANCE_ID=.*' reports/deploy.log | tail -n1 | cut -d= -f2)
+          echo "instance_id=${INSTANCE_ID:-unknown}" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------- 7. Verify
+      # Independent check from outside the instance: the app must answer on its
+      # public address AND report this commit's version.
+      - name: "7. Verify deployment (/health from the pipeline)"
+        id: verify
+        run: |
+          url="http://$EC2_HOST:$APP_PORT/health"
+          for i in $(seq 1 12); do
+            body=$(curl -fsS --max-time 5 "$url" || true)
+            if [ -n "$body" ] && jq -e --arg v "$IMAGE_TAG" '.status == "ok" and .version == $v' <<<"$body" >/dev/null 2>&1; then
+              echo "Healthy: $body" | tee reports/verify.log
+              echo "health=$(jq -c . <<<"$body")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Attempt $i/12: $url -> ${body:-no answer}" | tee -a reports/verify.log
+            sleep 5
+          done
+          echo "::error::$url never reported status=ok for version $IMAGE_TAG" | tee -a reports/verify.log
+          exit 1
+
+      # ------------------------------------------------------- cleanup
+      - name: "Close the security group again and remove the SSH key"
+        if: always()
+        run: |
+          rm -f ~/.ssh/ec2_key
+          if [ -n "${RUNNER_IP:-}" ] && [ -n "$EC2_SECURITY_GROUP_ID" ]; then
+            for port in 22 "$APP_PORT"; do
+              aws ec2 revoke-security-group-ingress --group-id "$EC2_SECURITY_GROUP_ID" \
+                --ip-permissions "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=$RUNNER_IP/32}]" \
+                >/dev/null 2>&1 && echo "Closed tcp/$port for $RUNNER_IP/32" || true
+            done
+          fi
+
+      # ------------------------------------------------------- 8. Notify
+      - name: "8. Work out the result and build the email"
+        id: result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          O_CHECKOUT: ${{ steps.checkout.outcome }}
+          O_SETUP_PYTHON: ${{ steps.setup_python.outcome }}
+          O_INSTALL: ${{ steps.install.outcome }}
+          O_TEST: ${{ steps.test.outcome }}
+          O_BUILD: ${{ steps.build.outcome }}
+          O_SMOKE: ${{ steps.smoke.outcome }}
+          O_AWS_CREDS: ${{ steps.aws_creds.outcome }}
+          O_ECR_LOGIN: ${{ steps.ecr_login.outcome }}
+          O_PUSH: ${{ steps.push.outcome }}
+          O_SG_OPEN: ${{ steps.sg_open.outcome }}
+          O_DEPLOY: ${{ steps.deploy.outcome }}
+          O_VERIFY: ${{ steps.verify.outcome }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          IMAGE_URI: ${{ steps.push.outputs.image_uri }}
+          INSTANCE_ID: ${{ steps.deploy.outputs.instance_id }}
+          HEALTH: ${{ steps.verify.outputs.health }}
+        run: |
+          if [ -z "$SMTP_SERVER" ]; then
+            echo "::warning::SMTP_SERVER secret is not set - no email will be sent (see README)"
+          fi
+          if [ -f scripts/ci/notify.py ]; then
+            python3 scripts/ci/notify.py
+          else  # checkout itself failed, so the script is not available
+            mkdir -p reports
+            echo "Pipeline failed at the Checkout stage. Run: $RUN_URL" > reports/email.txt
+            cp reports/email.txt reports/email.html
+            {
+              echo "status=failure"; echo "failed_stage=Checkout"; echo "attachments="; echo "priority=high"
+              echo "subject=❌ FAILED at Checkout stage | ${REPO#*/} | $BRANCH@${SHA:0:7}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "8. Send email notification"
+        if: always() && steps.result.outcome == 'success' && env.SMTP_SERVER != ''
+        uses: dawidd6/action-send-mail@v24
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT || '465' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          from: GitHub Actions CI/CD <${{ secrets.EMAIL_FROM || secrets.SMTP_USERNAME }}>
+          to: ${{ secrets.EMAIL_TO }}
+          subject: ${{ steps.result.outputs.subject }}
+          html_body: file://reports/email.html
+          body: file://reports/email.txt
+          attachments: ${{ steps.result.outputs.attachments }}
+          priority: ${{ steps.result.outputs.priority }}

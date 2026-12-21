@@ -1,0 +1,2 @@
+# Test/dev-only dependencies (installed by the pipeline's Install step, NOT shipped in the image)
+pytest==9.1.1
