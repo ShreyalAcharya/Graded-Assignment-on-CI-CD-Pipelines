@@ -426,16 +426,20 @@ Stored in [`docs/screenshots/`](docs/screenshots/).
 | 2 | Success email received |
 | 3 | App running on EC2 (`http://<EC2_HOST>:5000/` and `/health`) |
 | 4 | Intentionally broken run — pipeline stopped at **Test**, later stages skipped |
+| 4b | The same failed run's summary page: failed stage, image *not* pushed, EC2 *not* touched |
 | 5 | Failure email received, naming the **Test** stage |
 | 6 | ECR repository showing images tagged with commit SHAs |
+| 7 | A later deploy log: the running container (`f0f18ef…`) is stopped and removed, the new one (`c2ad814…`) started and verified by `/health` |
 
 ![1 - successful pipeline run](docs/screenshots/01-pipeline-success.png)
 ![1b - run summary](docs/screenshots/01b-run-summary.png)
 ![2 - success email](docs/screenshots/02-success-email.png)
 ![3 - app on EC2](docs/screenshots/03-app-on-ec2.png)
 ![4 - failed run stopped at Test](docs/screenshots/04-pipeline-failed-at-test.png)
+![4b - failed run summary](docs/screenshots/04b-failed-run-summary.png)
 ![5 - failure email](docs/screenshots/05-failure-email.png)
 ![6 - ECR image tags](docs/screenshots/06-ecr-image-tags.png)
+![7 - deploy replaces the running container](docs/screenshots/07-deploy-replaces-container.png)
 
 ---
 
