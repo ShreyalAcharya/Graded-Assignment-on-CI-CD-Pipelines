@@ -81,6 +81,11 @@ Triggers: `on: push` to **`main`** (every push) plus a manual **Run workflow** b
 └── docs/screenshots/              # evidence: pipeline runs and emails
 ```
 
+Changed in `app.py` (besides adding `/health`): the upstream code always passed `tlsCAFile=certifi.where()`,
+which **forces TLS** and only works with MongoDB Atlas — every connection to a plain MongoDB (the CI test
+database, the MongoDB container on EC2) failed with *SSL handshake failed*. The CA bundle is now applied only
+when the connection string uses TLS (`mongodb+srv://` or `tls=true`). The first pipeline run caught this.
+
 Removed from the upstream repo: `start_flask.sh` (it contained a hard-coded MongoDB connection string with a
 password), `azure-pipelines.yml` and the upstream `securegate` workflows — the assignment asks for exactly one
 pipeline tool, and no credentials may live in the repository.

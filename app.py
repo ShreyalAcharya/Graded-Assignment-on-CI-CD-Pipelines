@@ -14,7 +14,12 @@ app.secret_key = os.getenv("SECRET_KEY")
 
 # Use certifi CA bundle explicitly for cross-platform TLS reliability
 # (notably fixes common macOS certificate verification failures).
-mongo = PyMongo(app, tlsCAFile=certifi.where())
+# Only for TLS connections (MongoDB Atlas "mongodb+srv://" or "tls=true"):
+# passing tlsCAFile forces TLS, which breaks a plain MongoDB such as the CI
+# test database or the MongoDB container on EC2.
+_mongo_uri = (app.config["MONGO_URI"] or "").lower()
+_mongo_uses_tls = _mongo_uri.startswith("mongodb+srv://") or "tls=true" in _mongo_uri or "ssl=true" in _mongo_uri
+mongo = PyMongo(app, tlsCAFile=certifi.where()) if _mongo_uses_tls else PyMongo(app)
 
 # Home page -> list students
 @app.route('/')
