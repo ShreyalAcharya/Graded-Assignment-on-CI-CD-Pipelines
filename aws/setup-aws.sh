@@ -92,11 +92,24 @@ fi
 
 # ---------------------------------------------------------------- 4. Pipeline role
 say "4/8 IAM role for GitHub Actions: $GH_ROLE"
+# GitHub's OIDC "sub" claim: repos created after 2026-07-15 use the immutable format
+#   repo:OWNER@OWNER_ID/REPO@REPO_ID:ref:refs/heads/main
+# older repos use repo:OWNER/REPO:ref:refs/heads/main. Trust both (exact match, main branch only).
+if [ -z "${GITHUB_REPO_ID:-}" ] || [ -z "${GITHUB_OWNER_ID:-}" ]; then
+  REPO_JSON=$(curl -fsS "https://api.github.com/repos/$GITHUB_REPO") \
+    || die "Cannot read https://api.github.com/repos/$GITHUB_REPO (private repo? set GITHUB_REPO_ID and GITHUB_OWNER_ID)"
+  GITHUB_REPO_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"$REPO_JSON")
+  GITHUB_OWNER_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["owner"]["id"])' <<<"$REPO_JSON")
+fi
+SUB_CLASSIC="repo:$GITHUB_REPO:ref:refs/heads/main"
+SUB_IMMUTABLE="repo:${GITHUB_REPO%%/*}@$GITHUB_OWNER_ID/${GITHUB_REPO#*/}@$GITHUB_REPO_ID:ref:refs/heads/main"
+echo "trusting: $SUB_CLASSIC"
+echo "     and: $SUB_IMMUTABLE"
 TRUST=$(cat <<EOF
 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"$OIDC_ARN"},
  "Action":"sts:AssumeRoleWithWebIdentity","Condition":{
   "StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com",
-                  "token.actions.githubusercontent.com:sub":"repo:$GITHUB_REPO:ref:refs/heads/main"}}}]}
+                  "token.actions.githubusercontent.com:sub":["$SUB_CLASSIC","$SUB_IMMUTABLE"]}}}]}
 EOF
 )
 PERMS=$(cat <<EOF

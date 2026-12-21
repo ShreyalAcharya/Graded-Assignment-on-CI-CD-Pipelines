@@ -422,6 +422,7 @@ Stored in [`docs/screenshots/`](docs/screenshots/).
 | # | What it shows |
 |---|---------------|
 | 1 | Full pipeline run, all stages green, ending in a successful EC2 deployment |
+| 1b | The same run's summary page: image tag = commit SHA, EC2 instance, live `/health` answer |
 | 2 | Success email received |
 | 3 | App running on EC2 (`http://<EC2_HOST>:5000/` and `/health`) |
 | 4 | Intentionally broken run — pipeline stopped at **Test**, later stages skipped |
@@ -429,6 +430,7 @@ Stored in [`docs/screenshots/`](docs/screenshots/).
 | 6 | ECR repository showing images tagged with commit SHAs |
 
 ![1 - successful pipeline run](docs/screenshots/01-pipeline-success.png)
+![1b - run summary](docs/screenshots/01b-run-summary.png)
 ![2 - success email](docs/screenshots/02-success-email.png)
 ![3 - app on EC2](docs/screenshots/03-app-on-ec2.png)
 ![4 - failed run stopped at Test](docs/screenshots/04-pipeline-failed-at-test.png)
@@ -457,6 +459,7 @@ Stored in [`docs/screenshots/`](docs/screenshots/).
 | Symptom | Fix |
 |---------|-----|
 | *Credentials could not be loaded* (Push to ECR) | Set `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, **or** `AWS_ROLE_ARN` with the OIDC provider created. |
+| *Not authorized to perform sts:AssumeRoleWithWebIdentity* | The role's trust policy must match GitHub's `sub` claim. Repos created after 15 July 2026 use the immutable format `repo:OWNER@OWNER_ID/REPO@REPO_ID:ref:refs/heads/main` (this repo: `repo:ShreyalAcharya@51136352/Graded-Assignment-on-CI-CD-Pipelines@1505713847:...`). `aws/setup-aws.sh` trusts both formats. |
 | `name unknown: The repository ... does not exist` | Create the ECR repo (4.1) or set the `ECR_REPOSITORY` variable / `AWS_REGION` to match it. |
 | *UnauthorizedOperation* on `authorize-security-group-ingress` | Add the security-group statement of `aws/github-actions-iam-policy.json` with your SG ID. |
 | SSH *Connection timed out* | Wrong `EC2_HOST` (IP changed? use an Elastic IP) or `EC2_SECURITY_GROUP_ID` missing/wrong. |
