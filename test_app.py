@@ -39,8 +39,7 @@ def test_home_page(client):
     """Test if home page loads correctly"""
     response = client.get('/')
     assert response.status_code == 200
-    # DEMO: intentionally broken assertion to show the pipeline stopping at the Test stage
-    assert b"Student Registration Portal" in response.data
+    assert b"Test Student" in response.data
 
 
 def test_add_student(client):
